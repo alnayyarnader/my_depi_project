@@ -96,7 +96,7 @@ jobs:
   terraform-deploy:
     name: "Terraform Deploy (${{ github.event.inputs.target_env || 'production' }})"
     runs-on: ubuntu-latest
-    needs: [build-and-push,sonarqube-testing]
+    needs: [sonarqube-testing]
     if: >
       always() &&
       (github.event_name == 'push' || github.event.inputs.action == 'deploy') &&
@@ -273,9 +273,9 @@ jobs:
 
   # ==================== 3. ANSIBLE CONFIGURATION ====================
   ansible-configuration:
-    name: "Ansible Configure (${{ github.event.inputs.target_env || 'production' }})"
+    name: "Configuring K8s Env on AWS EC2 Instance via Ansible"
     runs-on: ubuntu-latest
-    needs: [build-and-push, terraform-deploy]
+    needs: [terraform-deploy]
     if: github.event_name == 'push' || github.event.inputs.action == 'deploy'
     steps:
       - name: 1. Checkout GitHub Repository
