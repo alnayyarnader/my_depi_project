@@ -16,6 +16,7 @@ spec:
       containers:
       - name: frontend
         image: alnayyarnader/depi-frontend:latest
+        imagePullPolicy: Always
         ports:
         - containerPort: {{ frontend_port }}
         envFrom:

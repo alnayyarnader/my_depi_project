@@ -1,145 +1,269 @@
 name: cicd
- 
+
 on:
   push:
-    branches: 
+    branches:
       - "*"
-  pull_request:
-    branches: [ "main", "master" ]
   workflow_dispatch:
     inputs:
       target_env:
-        description: 'Select Target Infrastructure'
+        description: "Select Target Infrastructure"
         required: true
-        default: 'production'
+        default: "production"
         type: choice
         options:
           - production
           - staging
           - dev
       action:
-        description: 'Choose Infrastructure Action'
+        description: "Choose Infrastructure Action"
         required: true
-        default: 'deploy'
+        default: "deploy"
         type: choice
         options:
           - deploy
           - status
           - destroy
 
-env:
-  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-  AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
-  TF_TOKEN_app_terraform_io: ${{ secrets.depi_terraform_API_TOKEN }}
-
 jobs:
-
+  # ==================== 1. BUILD & PUSH IMAGES ====================
   build-and-push:
     if: github.event_name == 'push' || github.event.inputs.action == 'deploy'
     runs-on: ubuntu-latest
     steps:
-    - name: 1. Checkout Repository
-      uses: actions/checkout@v4
-
-    - name: 2. Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
-
-    - name: 3. Log in to Docker Hub
-      uses: docker/login-action@v3
-      with:
-        username: ${{ secrets.DOCKER_HUB_USERNAME }}
-        password: ${{ secrets.DOCKER_HUB_PASSWORD }}
-
-    - name: 4. Build and Push Backend Image
-      uses: docker/build-push-action@v5
-      with:
-        context: ./backend
-        file: ./backend/Dockerfile
-        push: true
-        tags: |
-          ${{ secrets.DOCKER_HUB_USERNAME }}/depi-backend:latest
-          ${{ secrets.DOCKER_HUB_USERNAME }}/depi-backend:${{ github.sha }}
-
-  
-    - name: 4. Build and Push Frontend Image
-      uses: docker/build-push-action@v5
-      with:
-        context: ./frontend
-        file: ./frontend/Dockerfile
-        push: true
-        tags: |
-          ${{ secrets.DOCKER_HUB_USERNAME }}/depi-frontend:latest
-          ${{ secrets.DOCKER_HUB_USERNAME }}/depi-frontend:${{ github.sha }}
-
-
-  provision-and-deploy:
-    name: "Run Action: ${{ github.event.inputs.action || 'deploy' }}"
-    runs-on: ubuntu-latest
-    needs: [build-and-push]
-    if: always() && (needs.build-and-push.result == 'success' || needs.build-and-push.result == 'skipped')
-
-    steps:
-      - name: 1. Checkout GitHub Repository
+      - name: 1. Checkout Repository
         uses: actions/checkout@v4
 
-      - name: 2. Setup Terraform CLI
+      - name: 2. Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 3. Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_PASSWORD }}
+
+      - name: 4. Build and Push Backend Image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_HUB_USERNAME }}/depi-backend:latest
+            ${{ secrets.DOCKER_HUB_USERNAME }}/depi-backend:${{ github.sha }}
+
+      - name: 5. Build and Push Frontend Image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_HUB_USERNAME }}/depi-frontend:latest
+            ${{ secrets.DOCKER_HUB_USERNAME }}/depi-frontend:${{ github.sha }}
+
+  # ==================== 2A. TERRAFORM DEPLOY ====================
+  terraform-deploy:
+    name: "Terraform Deploy (${{ github.event.inputs.target_env || 'production' }})"
+    runs-on: ubuntu-latest
+    needs: [build-and-push]
+    if: >
+      always() &&
+      (github.event_name == 'push' || github.event.inputs.action == 'deploy') &&
+      (needs.build-and-push.result == 'success' || needs.build-and-push.result == 'skipped')
+    defaults:
+      run:
+        working-directory: ./terraform
+    outputs:
+      my_server_public_ip: ${{ steps.tf_output.outputs.public_ip }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Extract S3 backend config (bucket name) from backend.tf
+        id: tf_backend
+        run: |
+          BUCKET_NAME=$(grep -E '^\s*bucket\s*=' backend.tf | cut -d'"' -f2)
+          echo "bucket=$BUCKET_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+          
+
+      - name: Setup Terraform
         uses: hashicorp/setup-terraform@v4
         with:
           terraform_wrapper: false
 
-      - name: 3. Initialize Terraform & Fetch State from HCP Cloud
-        working-directory: ./terraform
+      - name: Ensure S3 state bucket exists
+        run: |
+          BUCKET_NAME="${{ steps.tf_backend.outputs.bucket }}"
+          REGION="${{ secrets.AWS_DEFAULT_REGION }}"
+
+          if ! aws s3api head-bucket --bucket "$BUCKET_NAME" 2>/dev/null; then
+            aws s3api create-bucket \
+              --bucket "$BUCKET_NAME" \
+              --region "$REGION" \
+              --create-bucket-configuration LocationConstraint="$REGION"
+
+            aws s3api put-public-access-block \
+              --bucket "$BUCKET_NAME" \
+              --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+
+            aws s3api put-bucket-versioning \
+              --bucket "$BUCKET_NAME" \
+              --versioning-configuration Status=Enabled
+          fi
+
+      - name: Terraform Init & Apply
         run: |
           terraform init
-
-      # =========================================================================
-      # CHECK STATUS ONLY
-      # =========================================================================
-      - name: Check Detailed Infrastructure & Cost Status
-        if: ${{ github.event.inputs.action == 'status' }}
-        working-directory: ./terraform
-        run: |
-          echo "=== REFRESHING LIVE AWS DATA ==="
-          terraform init
-          terraform apply -refresh-only -auto-approve
-          echo "=== GENERATING DETAILED INFRASTRUCTURE & COST REPORT ==="
-          terraform output infrastructure_audit_report
-           
-      # =========================================================================
-      # CLEAN UP / DESTROY ALL INFRASTRUCTURE
-      # =========================================================================
-      - name: Destroy All AWS Resources & Update HCP State
-        if: ${{ github.event.inputs.action == 'destroy' }}
-        working-directory: ./terraform
-        run: |
-          echo "Destroying all AWS resources tracked in HCP Terraform..."
-          terraform destroy -auto-approve
-          echo "All AWS infrastructure has been cleanly terminated!"
-
-      # =========================================================================
-      # PROVISION INFRASTRUCTURE VIA TERRAFORM and CONFIGURE IT VIA ANSIBLE
-      # =========================================================================
-      - name: 4. Provision AWS Infrastructure (Terraform Apply)
-        if: ${{ github.event_name == 'push' || github.event.inputs.action == 'deploy' }}
-        working-directory: ./terraform
-        run: |
           terraform apply -auto-approve
-          echo "EC2_IP=$(terraform output -raw public_ip)" >> $GITHUB_ENV
 
-      - name: 5. Configure SSH Key for Ansible
-        if: ${{ github.event_name == 'push' || github.event.inputs.action == 'deploy' }}
+      - name: Export Public IP to Job Output
+        id: tf_output
+        run: |
+          PUBLIC_IP=$(terraform output -raw public_ip)
+          echo "public_ip=$PUBLIC_IP" >> "$GITHUB_OUTPUT"
+
+  # ==================== 2B. TERRAFORM STATUS ====================
+  terraform-status:
+    name: "Terraform Status Check"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'status'
+    defaults:
+      run:
+        working-directory: ./terraform
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+
+      - name: Extract S3 backend config (bucket name) from backend.tf
+        id: tf_backend
+        run: |
+          BUCKET_NAME=$(grep -E '^\s*bucket\s*=' backend.tf | cut -d'"' -f2)
+          echo "bucket=$BUCKET_NAME" >> "$GITHUB_OUTPUT"
+
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
+
+      - name: Show Infrastructure State
+        run: |
+          BUCKET_NAME="${{ steps.tf_backend.outputs.bucket }}"
+          if aws s3api head-bucket --bucket "$BUCKET_NAME" 2>/dev/null; then
+            echo "S3 State Bucket '$BUCKET_NAME' exists."
+            terraform init
+            terraform apply -refresh-only -auto-approve
+            echo "=== FULL CLOUD RESOURCE DETAILS ==="
+            terraform show
+            echo "=== DEFINED OUTPUTS ==="
+            terraform output
+
+          else
+            echo "S3 State Bucket '$BUCKET_NAME' is deleted (no active infrastructure)."
+          fi
+
+
+  # ==================== 2C. TERRAFORM DESTROY ====================
+  terraform-destroy:
+    name: "Terraform Destroy Infrastructure & State"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'destroy'
+    defaults:
+      run:
+        working-directory: ./terraform
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Extract S3 backend config (bucket name) from backend.tf
+        id: tf_backend
+        run: |
+          BUCKET_NAME=$(grep -E '^\s*bucket\s*=' backend.tf | cut -d'"' -f2)
+          echo "bucket=$BUCKET_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform Init & Destroy
+        run: |
+          BUCKET_NAME="${{ steps.tf_backend.outputs.bucket }}"
+          if aws s3api head-bucket --bucket "$BUCKET_NAME" 2>/dev/null; then
+            terraform init
+            terraform destroy -auto-approve
+          fi
+
+      - name: Empty and Delete S3 State Bucket
+        run: |
+          BUCKET_NAME="${{ steps.tf_backend.outputs.bucket }}"
+          if aws s3api head-bucket --bucket "$BUCKET_NAME" 2>/dev/null; then
+            aws s3api list-object-versions \
+              --bucket "$BUCKET_NAME" \
+              --output json \
+              --query '{Objects: Versions[].{Key:Key,VersionId:VersionId}}' > versions.json
+            if grep -q '"Key"' versions.json; then
+              aws s3api delete-objects --bucket "$BUCKET_NAME" --delete file://versions.json
+            fi
+
+            aws s3api list-object-versions \
+              --bucket "$BUCKET_NAME" \
+              --output json \
+              --query '{Objects: DeleteMarkers[].{Key:Key,VersionId:VersionId}}' > markers.json
+            if grep -q '"Key"' markers.json; then
+              aws s3api delete-objects --bucket "$BUCKET_NAME" --delete file://markers.json
+            fi
+
+            aws s3api delete-bucket --bucket "$BUCKET_NAME"
+          fi
+
+  # ==================== 3. ANSIBLE CONFIGURATION ====================
+  ansible-configuration:
+    name: "Ansible Configure (${{ github.event.inputs.target_env || 'production' }})"
+    runs-on: ubuntu-latest
+    needs: [build-and-push, terraform-deploy]
+    if: github.event_name == 'push' || github.event.inputs.action == 'deploy'
+    steps:
+      - name: 1. Checkout GitHub Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Configure SSH Key for Ansible
         run: |
           mkdir -p ~/.ssh
           echo "${{ secrets.DEPI_LOCALLY_GENERATED_SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
 
-      - name: 6. Inject EC2_IP into Ansible hosts.yaml & Wait for SSH
-        if: ${{ github.event_name == 'push' || github.event.inputs.action == 'deploy' }}
+      - name: 3. Inject EC2_IP into Ansible hosts.yaml & Wait for SSH
         env:
           TARGET_ENV: ${{ github.event.inputs.target_env || 'production' }}
         working-directory: ./ansible
-        run: | 
+        run: |
+          EC2_IP="${{ needs.terraform-deploy.outputs.my_server_public_ip }}"
           mkdir -p inventories/$TARGET_ENV
           cat << EOF > inventories/$TARGET_ENV/hosts.yaml
           all:
@@ -152,21 +276,15 @@ jobs:
           echo "Waiting for SSH port 22 on $EC2_IP..."
           timeout 120 bash -c "until nc -z -v -w5 $EC2_IP 22; do sleep 5; done"
 
-      - name: 7. Install Ansible and Kubernetes Python Client
-        if: ${{ github.event_name == 'push' || github.event.inputs.action == 'deploy' }}
+      - name: 4. Install Ansible and Kubernetes Python Client
         run: |
           python -m pip install --upgrade pip
           pip install ansible "kubernetes>=24.2.0"
 
-
-
-      - name: 8. Install Ansible Collections  (kubernetes core)
-        if: ${{ github.event_name == 'push' || github.event.inputs.action == 'deploy' }}
+      - name: 5. Install Ansible Collections (kubernetes core)
         run: ansible-galaxy collection install -r ansible/requirements.yaml
 
-
-      - name: 9. Run Ansible Playbook (Decrypt Vault in RAM)
-        if: ${{ github.event_name == 'push' || github.event.inputs.action == 'deploy' }}
+      - name: 6. Run Ansible Playbook (Decrypt Vault in RAM)
         working-directory: ./ansible
         env:
           VAULT_PASS: ${{ secrets.ANSIBLE_VAULT_PASSWORD }}

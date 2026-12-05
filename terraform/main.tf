@@ -1,30 +1,7 @@
-terraform {
-  required_version = ">= 1.5.0"
-
-  cloud {
-    organization = "my-depi-project"
-
-    workspaces {
-      name = "depi-aws-ec2-instance"
-    }
-  }
-
-  required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = "~> 5.0"
-    }
-  }
-}
-
-provider "aws" {
-  region = "eu-north-1"
-}
-
-# 1. Create the Security Group via Terraform
-resource "aws_security_group" "allow_ssh" {
-  name        = "free-tier-ssh-sg"
-  description = "Allow inbound SSH traffic"
+# Create the security group first
+resource "aws_security_group" "my-sg" {
+  name        = "free-tier-sg"
+  description = "Allow inbound ssh,http,https traffic"
 
   ingress {
     description = "SSH from anywhere"
@@ -42,6 +19,16 @@ resource "aws_security_group" "allow_ssh" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
+
+  ingress {
+    description = "HTTPS from anywhere"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+
   egress {
     from_port   = 0
     to_port     = 0
@@ -50,7 +37,7 @@ resource "aws_security_group" "allow_ssh" {
   }
 
   tags = {
-    Name = "Free-Tier-SSH-SG"
+    Name = "Free-Tier-SG"
   }
 }
 
@@ -70,12 +57,12 @@ data "aws_ami" "ubuntu" {
   }
 }
 
-# 2. Create the EC2 Instance and attach the Security Group
-resource "aws_instance" "my_server" {
+# Create the EC2 Instance and attach the Security Group
+resource "aws_instance" "my-server" {
   ami           = data.aws_ami.ubuntu.id
-  instance_type = "t3.medium"
+  instance_type = var.instance_type
 
-  vpc_security_group_ids = [aws_security_group.allow_ssh.id]
+  vpc_security_group_ids = [aws_security_group.my-sg.id]
   key_name               = "depi_locally_generated_ssh_public_key"
 
   credit_specification {
@@ -83,7 +70,7 @@ resource "aws_instance" "my_server" {
   }
 
   root_block_device {
-    volume_size           = 15
+    volume_size           = 20
     volume_type           = "gp3"
     delete_on_termination = true
   }
@@ -91,9 +78,4 @@ resource "aws_instance" "my_server" {
   tags = {
     Name = "Free-Tier-Ubuntu-Server"
   }
-}
-
-# 3. OUTPUT THE IP FOR ANSIBLE:
-output "public_ip" {
-  value = aws_instance.my_server.public_ip
 }
